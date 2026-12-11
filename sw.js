@@ -1,4 +1,4 @@
-const CACHE = 'catwatch-v1.4.0';
+const CACHE = 'catwatch-v1.5.0';
 const ASSETS = ['./', './index.html', './manifest.json', './config.js', './icon.svg'];
 
 self.addEventListener('install', (e) => {
