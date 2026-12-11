@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>CatWatch</title>
+  <link rel="manifest" href="manifest.json">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <style>
+    body,html{margin:0;height:100%;font-family:system-ui,sans-serif}
+    #map{height:100%;width:100%}
+    #bar{position:fixed;top:10px;left:50px;right:10px;z-index:1000;display:flex;gap:6px}
+    input,select,textarea,button{padding:8px;font-size:15px}
+    #q{flex:1;min-width:0}
+    #hint{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);background:#fff;padding:6px 12px;border:1px solid #ccc;z-index:1000;font-size:13px}
+    #modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:2000;padding:16px;overflow:auto}
+    #box{background:#fff;padding:16px;max-width:420px;margin:auto;display:flex;flex-direction:column;gap:8px}
+    .popup-img{width:100%;max-height:180px;object-fit:cover;margin-top:6px}
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <input id="q" placeholder="Search name, notes, or scan/type 15-digit chip ID">
+    <button id="locBtn" type="button">Drop at GPS</button>
+    <a href="https://www.aaha.org/your-pet/pet-microchip-lookup/" target="_blank" rel="noopener"><button type="button">AAHA Lookup</button></a>
+  </div>
+  <div id="hint">Tap anywhere on the map or use GPS to log a cat sighting</div>
+  <div id="map"></div>
+
+  <div id="modal">
+    <form id="box">
+      <strong>Log Cat Sighting</strong>
+      <input id="cat_name" placeholder="Cat name (or Unknown)">
+      <select id="status">
+        <option value="Stray">Stray / Roaming</option>
+        <option value="Lost">Lost Pet</option>
+        <option value="TNR Colony">TNR Colony Cat</option>
+      </select>
+      <input id="microchip_id" placeholder="15-digit Microchip ID (optional — Bluetooth scanner ready)">
+      <label><input type="checkbox" id="ear_tipped"> Ear-tipped (TNR fixed/vaccinated)</label>
+      <textarea id="notes" rows="2" placeholder="Collar, markings, temperament, contact info..."></textarea>
+      <input id="photo" type="file" accept="image/*" capture="environment">
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button type="button" id="cancelBtn">Cancel</button>
+        <button type="submit" id="saveBtn">Save Sighting</button>
+      </div>
+    </form>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script>
+    const SUPABASE_URL = 'https://kyerldfxiycrklggmqwy.supabase.co';
+    const SUPABASE_KEY = 'sb_publishable_c_W9-LvwDFju5Rli43JW7Q_GVqsqIvI';
+    const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // Centered on Philadelphia by default; updates when GPS is used
+    const map = L.map('map').setView([39.9526, -75.1652], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors'
+    }).addTo(map);
+
+    let allSightings = [];
+    let markersLayer = L.layerGroup().addTo(map);
+    let pendingCoords = null;
+
+    function openModal(lat, lng) {
+      pendingCoords = { lat, lng };
+      document.getElementById('modal').style.display = 'block';
+    }
+
+    function closeModal() {
+      document.getElementById('modal').style.display = 'none';
+      document.getElementById('box').reset();
+      pendingCoords = null;
+    }
+
+    map.on('click', (e) => openModal(e.latlng.lat, e.latlng.lng));
+
+    document.getElementById('locBtn').onclick = () => {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          const { latitude, longitude } = pos.coords;
+          map.setView([latitude, longitude], 16);
+          openModal(latitude, longitude);
+        },
+        () => alert('Location permission denied or unavailable. Tap the map to drop a pin manually.')
+      );
+    };
+
+    document.getElementById('cancelBtn').onclick = closeModal;
+
+    // Client-side image compression (~800px max width, JPEG 0.75) to protect 1GB free storage
+    function compressImage(file) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const scale = Math.min(1, 800 / img.width);
+          const canvas = document.createElement('canvas');
+          canvas.width = img.width * scale;
+          canvas.height = img.height * scale;
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob((blob) => resolve(blob), 'image/jpeg', 0.75);
+        };
+        img.src = URL.createObjectURL(file);
+      });
+    }
+
+    document.getElementById('box').onsubmit = async (e) => {
+      e.preventDefault();
+      if (!pendingCoords) return;
+      const btn = document.getElementById('saveBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+
+      try {
+        let photo_url = null;
+        const file = document.getElementById('photo').files[0];
+        if (file) {
+          const compressed = await compressImage(file);
+          const fileName = `${Date.now()}-${Math.random().toString(36).slice(2)}.jpg`;
+          const { error: upErr } = await db.storage.from('cat-photos').upload(fileName, compressed, { contentType: 'image/jpeg' });
+          if (upErr) throw upErr;
+          const { data } = db.storage.from('cat-photos').getPublicUrl(fileName);
+          photo_url = data.publicUrl;
+        }
+
+        const payload = {
+          cat_name: document.getElementById('cat_name').value.trim() || 'Unknown Cat',
+          status: document.getElementById('status').value,
+          microchip_id: document.getElementById('microchip_id').value.trim() || null,
+          ear_tipped: document.getElementById('ear_tipped').checked,
+          notes: document.getElementById('notes').value.trim() || null,
+          photo_url,
+          lat: pendingCoords.lat,
+          lng: pendingCoords.lng
+        };
+
+        const { error: dbErr } = await db.from('sightings').insert([payload]);
+        if (dbErr) throw dbErr;
+
+        closeModal();
+        await loadSightings();
+      } catch (err) {
+        alert('Error saving sighting: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Sighting';
+      }
+    };
+
+    function renderMarkers(list) {
+      markersLayer.clearLayers();
+      const params = new URLSearchParams(window.location.search);
+      const targetChip = params.get('chip');
+      const targetId = params.get('id');
+
+      list.forEach((s) => {
+        const shareUrl = `${window.location.origin}${window.location.pathname}?${s.microchip_id ? 'chip=' + encodeURIComponent(s.microchip_id) : 'id=' + s.id}`;
+        const html = `
+          <strong>${s.cat_name || 'Unknown Cat'}</strong> [${s.status}]<br>
+          ${s.ear_tipped ? 'Ear-tipped (TNR)<br>' : ''}
+          ${s.microchip_id ? `Chip ID: <code>${s.microchip_id}</code><br>` : ''}
+          ${s.notes ? `${s.notes}<br>` : ''}
+          <small>Seen: ${new Date(s.created_at).toLocaleDateString()}</small><br>
+          <a href="${shareUrl}">Direct NFC/QR Tag Link</a>
+          ${s.photo_url ? `<img class="popup-img" src="${s.photo_url}" alt="Cat photo">` : ''}
+        `;
+        const marker = L.marker([s.lat, s.lng]).bindPopup(html).addTo(markersLayer);
+
+        if ((targetChip && s.microchip_id === targetChip) || (targetId && String(s.id) === targetId)) {
+          map.setView([s.lat, s.lng], 17);
+          marker.openPopup();
+        }
+      });
+    }
+
+    async function loadSightings() {
+      const { data, error } = await db.from('sightings').select('*').order('created_at', { ascending: false });
+      if (!error && data) {
+        allSightings = data;
+        renderMarkers(allSightings);
+      }
+    }
+
+    document.getElementById('q').oninput = (e) => {
+      const term = e.target.value.toLowerCase().trim();
+      if (!term) return renderMarkers(allSightings);
+      const filtered = allSightings.filter((s) =>
+        (s.cat_name && s.cat_name.toLowerCase().includes(term)) ||
+        (s.microchip_id && s.microchip_id.toLowerCase().includes(term)) ||
+        (s.notes && s.notes.toLowerCase().includes(term))
+      );
+      renderMarkers(filtered);
+    };
+
+    loadSightings();
+  </script>
+</body>
+</html>
