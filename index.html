@@ -182,7 +182,11 @@
         renderMarkers(allSightings);
       }
     }
-
+    
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('./sw.js');
+    }
+    
     document.getElementById('q').oninput = (e) => {
       const term = e.target.value.toLowerCase().trim();
       if (!term) return renderMarkers(allSightings);
